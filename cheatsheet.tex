@@ -1,0 +1,238 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=1.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{codebg}{HTML}{F4F6F8}
+\definecolor{cmt}{HTML}{6A737D}
+\titleformat{\section}{\Large\bfseries\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries\color{accent}}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{1.1em}{0.4em}
+\titlespacing*{\subsection}{0pt}{0.8em}{0.25em}
+\setlist{nosep,leftmargin=1.3em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.3em}
+
+\lstset{basicstyle=\ttfamily\footnotesize,backgroundcolor=\color{codebg},frame=none,
+        columns=fullflexible,keepspaces=true,breaklines=true,
+        commentstyle=\color{cmt}\itshape,
+        xleftmargin=0.4em,aboveskip=0.4em,belowskip=0.4em}
+
+\newcommand{\fn}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\xor}{\oplus}
+\newcommand{\why}[1]{\hfill\hyperref[#1]{\small$\to$\,why}}
+
+\begin{document}
+
+\begin{center}
+  {\LARGE\bfseries\color{accent} Symmetric crypto --- CTF cheatsheet}\\[0.3em]
+  stream ciphers \,·\, block ciphers \,·\, modes \,·\, hashes \,·\, integrity \,·\, auth\\[0.2em]
+  {\small Toolkit: \fn{from symkit import *} \;·\; worked solutions in \fn{*/solution_kit.py} (and annotated \fn{*/solution.py})}
+\end{center}
+
+\tableofcontents
+
+% ======================================================================
+\section{Triage: symptom $\to$ attack $\to$ code}
+
+{\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{3.1cm} >{\raggedright\arraybackslash}p{4.2cm}@{}}
+\toprule
+\textbf{You see\dots} & \textbf{Attack} & \textbf{symkit / where} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Stream ciphers \& keystream reuse (AES-CTR, RC4, Salsa20, XOR)}}\\
+two ciphertexts, same key \& nonce/salt & two-time pad & \fn{two_time_pad(ck,pk,ct)} \\
+a known plaintext for one message & recover keystream, decrypt the other & \fn{recover_keystream(c,p)} then \fn{xor} \\
+only a crib/word you expect & crib dragging over $C_1\xor C_2$ & \fn{crib_drag(c1,c2,"word")} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Weak PRNG}}\\
+stream cipher keyed by an LCG / \fn{rand()} & recover state, roll forward & \fn{lcg_crack} + \fn{lcg_keystream} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Block ciphers (DES / AES; ECB)}}\\
+key is predictable / ``standardised'' & brute the tiny keyspace & \fn{brute_force_key(ct, keys, "DES")} \\
+DES, no key given & 56-bit brute (and parity quirk) & \fn{brute_force_key} over \fn{2**56} (or crib) \\
+double encryption $E_{K2}(E_{K1}(P))$, small keys & meet in the middle & \fn{meet_in_middle(P,C,range,keyfn)} \\
+repeated 16-byte blocks in an image/file & ECB structure leak + header crib & masks at BMP offset 54 = known PT \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Hashes}}\\
+custom ``hash'', output len == input len & it's invertible: run steps backward & \fn{rol}/\fn{ror} from symkit \\
+captured HTTP/RTSP Digest handshake & offline dictionary attack & \fn{crack_digest(...)} + rockyou \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Integrity / auth}}\\
+encrypt but no MAC; you can edit ciphertext & malleability / bit-flip forgery & \fn{bitflip(...)} / \fn{forge(blob,p,p')} \\
+token \fn{header.blob.tag}, alg in header & integrity downgrade (HMAC$\to$plain hash) & rewrite header, recompute tag \S\ref{rec:tok} \\
+server compares a secret byte-by-byte & timing attack & \fn{timing_recover(probe,len)} \\
+\bottomrule
+\end{tabularx}
+}
+
+\medskip
+{\footnotesize
+\textbf{Always look for:} a key/nonce/seed used twice; a known or guessable plaintext (file header, fixed format); a tiny or derivable key; ``encryption'' with no MAC; a homemade hash/cipher; anything whose output length equals its input length.\\
+\textbf{Always verify:} the recovered keystream reproduces \emph{all} known bytes; the decrypt is printable text / a known header; \fn{unhash(hash(x))==x} for a reversed hash. Garbage $=$ wrong offset, wrong known-plaintext byte, or wrong emit order --- not broken math.}
+
+% ======================================================================
+\section{Cipher \& mode reference}
+
+\subsection{Stream vs block, and the three modes}
+A \textbf{stream cipher} makes a pseudo-random \textbf{keystream} from (key, nonce) and does $C=P\xor \text{KS}$. A \textbf{block cipher} (AES, DES) encrypts fixed blocks; a \emph{mode} turns it into something usable:
+\begin{itemize}
+\item \textbf{ECB}: each block encrypted independently. Equal plaintext blocks $\to$ equal ciphertext blocks (leaks structure --- the ``ECB penguin'').
+\item \textbf{CBC}: $C_i=E_K(P_i\xor C_{i-1})$. Chains blocks; needs an IV.
+\item \textbf{CTR}: $C=P\xor E_K(\text{nonce}\,\|\,\text{counter})$. Turns a block cipher into a \emph{stream} cipher --- so AES-CTR has the exact fragility of any stream cipher.
+\end{itemize}
+
+\subsection{The two-time pad}
+If the same keystream encrypts two messages:
+$C_1=P_1\xor \text{KS}$, $C_2=P_2\xor \text{KS}$, so $C_1\xor C_2=P_1\xor P_2$ (keystream cancels). With one known plaintext: $\text{KS}=C_1\xor P_1$ and $P_2=C_2\xor \text{KS}$, i.e.\ $\boxed{P_2=C_1\xor P_1\xor C_2}$. No key needed.
+
+\subsection{LCG}
+$\text{state}\leftarrow(A\cdot\text{state}+C)\bmod M$; output byte $=(\text{state}\gg 16)\,\&\,\text{0xff}$. Each byte leaks 8 of the state bits; brute the rest and verify against the known keystream. Once you know one state, all past/future output is determined.
+
+\subsection{DES / AES facts}
+DES: 8-byte block, \textbf{56-bit} key (each key byte's low bit is an ignored \emph{parity} bit --- so keys differing only there are equivalent, e.g.\ \fn{IOTDEV24}$\equiv$\fn{IOTDEV25}). AES: 16-byte block, 128/192/256-bit key. \textbf{Double encryption} $E_{K2}(E_{K1}(\cdot))$ with $b$-bit keys gives $\approx b{+}1$ bits of security, \emph{not} $2b$: meet-in-the-middle via $E_{K1}(P)=D_{K2}(C)$.
+
+\subsection{What a hash must be}
+A real hash (1) \emph{compresses} (fixed output, loses information) and (2) is \emph{one-way} / collision-resistant. A ``hash'' with output length $=$ input length and only reversible steps (XOR, rotate, add, chaining) is a keyless \textbf{permutation} --- invert it step by step, rounds last-to-first.
+
+\subsection{HTTP / RTSP Digest auth (RFC 2069)}
+\fn{HA1}$=$\fn{MD5(user:realm:password)}, \fn{HA2}$=$\fn{MD5(method:uri)}, \fn{response}$=$\fn{MD5(HA1:nonce:HA2)}. The password never crosses the wire, but everything \emph{else} is in the captured handshake, so guessing is an \emph{offline} dictionary attack (no rate limit).
+
+% ======================================================================
+\section{Attack recipes + symkit code}
+
+\subsection{Two-time pad (nonce / key / seed reuse)}
+\begin{lstlisting}[language=Python]
+from symkit import *
+c1 = load_hex("ciphertext_known.hex"); c2 = load_hex("ciphertext_flag.hex")
+p1 = open("known_message.txt","rb").read()
+print(two_time_pad(c1, p1, c2).decode())      # P_flag = C_known ^ P_known ^ C_flag
+\end{lstlisting}
+
+\subsection{Crib dragging (find the known plaintext)}
+When you only suspect a word is in one of two same-keystream messages:
+\begin{lstlisting}[language=Python]
+for off, text in crib_drag(c_excel, c_word, "CONFIDENTIAL"):
+    print(off, text)        # readable hits reveal the OTHER file's bytes there
+\end{lstlisting}
+
+\subsection{LCG stream cipher}
+\begin{lstlisting}[language=Python]
+A, C, M = 1103515245, 12345, 2**31
+ks = recover_keystream(c_known, p_known)                 # first known bytes
+state = lcg_crack(ks, A, C, M, shift=16, state_bits=31)  # brute the unknown bits
+ks_full = lcg_keystream(state, len(secret), A, C, M)     # roll forward
+print(xor(secret, ks_full).decode())
+\end{lstlisting}
+
+\subsection{Predictable / small block-cipher key}
+\begin{lstlisting}[language=Python]
+keys = [b"IOTDEV"+f"{a}{b}".encode() for a in range(10) for b in range(10)]
+key, pt = brute_force_key(ct, keys, algo="DES", mode="ECB", want=b"cns{")
+print(key, strip_pkcs7(pt, block=8).decode())
+\end{lstlisting}
+
+\subsection{Meet-in-the-middle on double encryption}
+\begin{lstlisting}[language=Python]
+P = bytes.fromhex("0000ff0000ff0000ff000000000000ff")   # BMP 32bpp masks (offset 54)
+C = enc_bmp[54:70]
+keyfn = lambda k: k.to_bytes(3,"big") + b"\x00"*13       # 20-bit index -> AES key
+k1, k2 = meet_in_middle(P, C, range(2**20), keyfn)
+pt = ecb_decrypt(keyfn(k1), ecb_decrypt(keyfn(k2), target_ct))   # P = D_K1(D_K2(C))
+\end{lstlisting}
+
+\subsection{Invert a homemade ``hash''}
+\begin{lstlisting}[language=Python]
+from symkit import rol, ror
+s = bytearray.fromhex(digest)
+for rnd in reversed(range(ROUNDS)):          # rounds last-to-first
+    # undo each phase in reverse ORDER; XOR undoes itself; ror undoes rol;
+    # subtract undoes add; chaining: loop i backwards so s[i-1] is still final
+    ...
+print(s.decode())
+\end{lstlisting}
+
+\subsection{Malleability / bit-flip forgery (no MAC)}\label{rec:flip}
+\begin{lstlisting}[language=Python]
+ct2 = bitflip(ct, offset, b"user1", b"admin")   # same length! flips P at offset
+# or whole-record with a nonce prefix:
+forged = forge(nonce_plus_ct, known_pt, desired_pt, nonce_len=8)   # C' = C ^ (P ^ P')
+\end{lstlisting}
+
+\subsection{Token integrity downgrade}\label{rec:tok}
+Token \fn{header.payload.tag} where the header names the integrity algorithm. If the server obeys it, switch a keyed \fn{HMAC-SHA256} (unforgeable) to a plain \fn{SHA256} or \fn{none} that \emph{you} can compute, edit \fn{role=admin}, recompute the tag, re-encode (base64url). CBC/CTR give confidentiality, not integrity, so also try bit-flipping fields (\S\ref{rec:flip}).
+
+\subsection{Digest auth offline crack}
+\begin{lstlisting}[language=Python]
+pw = crack_digest(captured_response, "user", "PythonRTSP", nonce,
+                  "DESCRIBE", "rtsp://host:50002/video", "rockyou.txt")
+\end{lstlisting}
+
+\subsection{Timing attack}
+\begin{lstlisting}[language=Python]
+secret = timing_recover(lambda cand: measure_response_time(cand), length=32)
+# correct prefix -> server compares one more byte -> measurably slower
+\end{lstlisting}
+
+% ======================================================================
+\newpage
+\section{Plain-English walkthroughs (read this if the short version confused you)}
+
+\subsection{The vocabulary, in one place}
+\begin{itemize}
+\item \textbf{XOR ($\xor$).} Bitwise exclusive-or. Its magic property: $a\xor b\xor b=a$ --- XORing twice with the same thing cancels it. All stream-cipher attacks are just this.
+\item \textbf{Keystream.} A stream cipher turns the key (and a nonce) into a long pseudo-random byte string, then $\text{ciphertext}=\text{plaintext}\xor\text{keystream}$. The keystream depends \emph{only} on (key, nonce), never on the message.
+\item \textbf{Nonce / IV / salt / seed.} A value mixed in so the same key encrypts differently each time. \textbf{Reusing it with the same key is the cardinal sin} --- it reuses the keystream.
+\item \textbf{Known-plaintext / crib.} Any plaintext you already know (a file header, a fixed format, a photographed screen, a guessed word). It's the lever for almost every attack here.
+\item \textbf{Block vs stream, ECB/CBC/CTR.} A block cipher scrambles 16-byte chunks; a \emph{mode} says how to chain them. ECB encrypts each chunk alone (so repeats show), CBC chains them, CTR uses the block cipher to make a keystream (so it \emph{is} a stream cipher).
+\item \textbf{Hash vs cipher.} A cipher is reversible \emph{with the key}; a hash is meant to be irreversible for \emph{everyone} and to squash any input to a fixed size. If a ``hash'' keeps the length and only uses reversible steps, it's neither.
+\item \textbf{Confidentiality vs integrity.} Encryption hides content; it does \emph{not} stop someone editing the ciphertext. Detecting edits needs a MAC. Missing that is a whole class of bug.
+\item \textbf{Brute force vs meet-in-the-middle.} Brute force tries every key. MITM splits a two-stage problem so you try each stage once and match in a table --- turning $2^{40}$ into $\sim2^{21}$.
+\end{itemize}
+
+\subsection{Keystream reuse (the two-time pad) --- why it works}
+Encrypt two messages with the same keystream and subtract (XOR) the ciphertexts: the keystream is identical in both, so it cancels, leaving $P_1\xor P_2$. If you know $P_1$ (a known file, a photo of the Excel sheet, a fixed JSON format) you immediately get $P_2$. You never recover or need the key --- AES/RC4/Salsa20 aren't broken, they're \emph{misused} by reusing the nonce. You can only recover as many bytes of $P_2$ as you have known plaintext for $P_1$, but the flag usually sits early. The fix is always the same: a fresh nonce per message.
+
+\subsection{LCG ``stream cipher'' --- why it works}
+A Linear Congruential Generator ($\text{state}\leftarrow A\cdot\text{state}+C \bmod M$) looks random but is fully determined by its current state. The cipher reveals 8 bits of each state (the output byte); the other $\sim23$ bits you brute-force, keeping the only candidate whose rolled-forward output matches every known byte. Once you have one true state you can generate unlimited keystream and decrypt a message \emph{longer} than your known plaintext --- something a real stream cipher would never allow. Lesson: never key a cipher with a non-cryptographic PRNG (LCG, Mersenne Twister, \fn{rand()}).
+
+\subsection{DES / predictable keys --- why it works}
+DES uses a 56-bit key (the 64-bit key's low parity bits are ignored --- that's why several ``different'' keys decrypt identically). 56 bits is brute-forceable with real hardware, and \emph{retired} for that reason. But here the key was ``standardised'' into \fn{IOTDEV}$+$two digits --- about 100 guesses. A strong algorithm with a guessable key is no protection. Keys must be random, secret, and per-device.
+
+\subsection{Meet-in-the-middle on double encryption --- why it works}
+``Two 20-bit keys $=$ 40 bits, unbreakable!'' is the classic Double-DES fallacy. From $C=E_{K2}(E_{K1}(P))$ rearrange to $E_{K1}(P)=D_{K2}(C)$. With one known $(P,C)$: compute $E_{k1}(P)$ for all $2^{20}$ values of $k1$ and store them in a table; then compute $D_{k2}(C)$ for all $k2$ and look each up. A collision reveals $(K1,K2)$. Cost $\sim2^{21}$ time and $2^{20}$ memory --- seconds. Double encryption buys about one bit, not twenty. (This is why we use Triple-DES with specific keying, not ``double''.)
+
+\subsection{ECB structure leak --- why the BMP crib works}
+ECB encrypts identical plaintext blocks to identical ciphertext blocks, so a solid-colour image background becomes one 16-byte block repeated hundreds of times (you can \emph{see} the picture through the ciphertext). Separately, a BMP keeps a plaintext 54-byte header and then, for a standard 32-bpp image, fixed bitfield \emph{masks} at offset 54 (\fn{R=00FF0000}, \fn{G=0000FF00}, \fn{B=000000FF}, \fn{A=FF000000}). Those known bytes, paired with their ciphertext, are the known-plaintext pair that feeds the meet-in-the-middle. Standard file headers make excellent cribs.
+
+\subsection{Inverting a fake hash --- why it works}
+Each round does reversible things: XOR a constant, rotate bits (nothing is lost --- bits wrap), add a constant (mod 256), and chain each byte into the next. Every one of these undoes cleanly (XOR by itself, rotate the other way, subtract, un-chain), and the constants depend only on the round/index, never on secrets. So you apply the inverse of each step, within each round in the \emph{reverse order} they were applied, and the rounds in reverse order (7 down to 0). For the chaining step you must loop the index \emph{backwards} so each byte's neighbour still holds its final value when you undo it. A real hash can't be undone because it throws information away; these don't, so they can.
+
+\subsection{Integrity vs confidentiality (malleability \& tokens) --- why it works}
+A stream cipher's $C=P\xor\text{KS}$ means flipping a ciphertext bit flips exactly the same plaintext bit after decryption --- the keystream is unchanged because the nonce is unchanged. With no MAC, the server can't tell. If you know the plaintext at a position, you rewrite it to anything of the \emph{same length}: $C'=C\xor(P\xor P')$. (Length must match --- a stream cipher is byte-aligned, so inserting/removing bytes desyncs everything after.) The ``token downgrade'' is the same gap seen from the integrity side: if the attacker gets to pick the integrity algorithm, swapping a keyed HMAC for a plain hash (or \fn{none}) lets them forge the tag. Confidentiality is not integrity; use authenticated encryption (AES-GCM, ChaCha20-Poly1305) or encrypt-then-MAC.
+
+\subsection{Digest cracking \& timing --- why they work}
+\textbf{Digest:} challenge-response hides the password \emph{on the wire}, but once you've captured the handshake (realm, nonce, method, uri, and the client's response hash) you can test millions of guesses locally against the same MD5 formula --- no server, no lockout. A weak password in \fn{rockyou.txt} falls in seconds. \textbf{Timing:} if the server checks a secret byte-by-byte and stops at the first wrong byte, a guess with a correct first byte takes slightly longer (it checks a second byte before failing). Measuring response time leaks the secret one position at a time. Fix: strong passwords, slow salted KDFs, and \emph{constant-time} comparisons.
+
+% ======================================================================
+\section{Command \& encoding gotchas}
+\begin{itemize}
+\item \fn{load_hex(path)} reads hex with any whitespace; \fn{xor(a,b)} truncates to the shorter (keystream math); \fn{find_flag(bytes)} greps for \fn{cns{...}}.
+\item Decrypt looks like garbage? Check: known-plaintext reconstructed \emph{exactly} (every separator/newline), right offset, right emit order (LCG emits then advances), right block size for padding.
+\item \textbf{pcap:} dissect RTSP on a non-standard port with \fn{tshark -r f.pcapng -d tcp.port==50002,rtsp -O rtsp}.
+\item \textbf{sanity headers:} \fn{BM} (bmp), \fn{\x89PNG}, \fn{PK} (zip/office), \fn{HTTP/1.1}, \texttt{\{"} (json). Their fixed bytes make ready-made cribs.
+\item \textbf{base64url} (tokens) uses \fn{-} and \fn{_} and drops padding --- not the same as standard base64.
+\end{itemize}
+
+\end{document}
